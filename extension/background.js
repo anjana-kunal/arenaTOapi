@@ -71,7 +71,6 @@
       var pageCookies = await requestPageCookies();
       if (pageCookies) {
         console.log(TAG, 'Page cookies:', Object.keys(pageCookies).join(', '));
-        // 合并页面 cookies
         for (var k in pageCookies) {
           if (!state.cookies[k]) {
             state.cookies[k] = pageCookies[k];
@@ -252,13 +251,11 @@
         }
         if (msg.pageCookies) {
           console.log(TAG, 'Page cookies received:', Object.keys(msg.pageCookies).join(', '));
-          // 合并页面 cookies
           for (var k in msg.pageCookies) {
             if (!state.cookies[k]) {
               state.cookies[k] = msg.pageCookies[k];
             }
           }
-          // 重新检查 auth token
           var auth = state.cookies['arena-auth-prod-v1'] || '';
           if (!auth) {
             var p0 = state.cookies['arena-auth-prod-v1.0'] || '';
@@ -322,20 +319,25 @@
   });
 
   // ========== 定时任务 ==========
-  // 每 80 秒请求新 token（token 有效期约 2 分钟）
+  // Aggressively pre-fetch tokens to avoid v2 captcha prompts
+  // Token validity ~120s, so fetch every 40s to keep pool full
   setInterval(function() {
     cleanTokens();
     if (state.v3Tokens.length < 5) {
       requestToken();
+      // Request a second token if pool is very low
+      if (state.v3Tokens.length < 2) {
+        setTimeout(function() { requestToken(); }, 3000);
+      }
     }
-  }, 80000);
+  }, 40000);
 
-  // 每 30 秒推送一次
+  // Push to server every 20 seconds (faster sync)
   setInterval(function() {
     pushToServer();
-  }, 30000);
+  }, 20000);
 
-  // Poll frequently enough for a waiting API request to trigger V2 verification.
+  // Poll frequently for v2 verification requests
   setInterval(function() {
     if (!state.requestingV2) pushToServer();
   }, 5000);

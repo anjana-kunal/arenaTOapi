@@ -1,28 +1,28 @@
 # Arena2API
 
-将 [arena.ai](https://arena.ai) 的 300+ 模型通过 **OpenAI 兼容 API** 代理出来。
+Proxies 300+ models from [arena.ai](https://arena.ai) through an **OpenAI-compatible API**.
 
-## 技术原理
+## Technical Principles
 
-### 整体架构
+### Overall Architecture
 
 ```mermaid
 graph LR
-    Client["OpenAI 客户端<br/>(SDK / curl / 任意工具)"]
-    Server["Python 代理服务器<br/>localhost:9090"]
-    Ext["Chrome 扩展<br/>(arena.ai 页面内)"]
+    Client["OpenAI Client<br/>(SDK / curl / any tool)"]
+    Server["Python Proxy Server<br/>localhost:9090"]
+    Ext["Chrome Extension<br/>(inside arena.ai page)"]
     Arena["arena.ai API"]
 
-    Client -- "OpenAI 格式请求<br/>POST /v1/chat/completions" --> Server
-    Ext -- "定时推送 token / cookies / models<br/>POST /v1/extension/push" --> Server
-    Server -- "arena.ai 格式请求<br/>携带真实 token + cookies" --> Arena
-    Arena -- "SSE 流式响应<br/>(a0: / ag: / ad: 前缀)" --> Server
-    Server -- "OpenAI SSE 格式<br/>data: {choices: [...]}" --> Client
+    Client -- "OpenAI format request<br/>POST /v1/chat/completions" --> Server
+    Ext -- "Periodic push of token / cookies / models<br/>POST /v1/extension/push" --> Server
+    Server -- "arena.ai format request<br/>with real token + cookies" --> Arena
+    Arena -- "SSE Stream Response<br/>(a0: / ag: / ad: prefix)" --> Server
+    Server -- "OpenAI SSE format<br/>data: {choices: [...]}" --> Client
 ```
 
-### 扩展内部通信
+### Extension Internal Communication
 
-Chrome 扩展由三层脚本组成，通过消息桥接实现跨 world 通信：
+The Chrome extension consists of three layers of scripts, using message bridging for cross-world communication:
 
 ```mermaid
 sequenceDiagram
@@ -31,15 +31,15 @@ sequenceDiagram
     participant B as background.js<br/>(Service Worker)
     participant S as Python Server
 
-    Note over I: 页面加载完成
-    I->>I: 提取 models (Next.js 数据)
-    I->>I: 提取 cookies (document.cookie)
+    Note over I: Page loaded
+    I->>I: Extract models (Next.js data)
+    I->>I: Extract cookies (document.cookie)
     I->>C: window.postMessage({type: INIT})
     C->>B: chrome.runtime.sendMessage({type: PAGE_INIT})
-    B->>B: 合并 cookies + 存储 models
+    B->>B: Merge cookies + Store models
     B->>S: POST /v1/extension/push
 
-    Note over B: 每 80s 请求新 token
+    Note over B: Request new token periodically
     B->>C: sendMessage({type: NEED_TOKEN})
     C->>I: window.postMessage({type: GET_TOKEN})
     I->>I: grecaptcha.enterprise.execute(SITEKEY)
@@ -48,99 +48,101 @@ sequenceDiagram
     B->>S: POST /v1/extension/push
 ```
 
-### 请求处理流程
+### Request Processing Flow
 
-当客户端发起 `/v1/chat/completions` 请求时：
+When a client initiates a `/v1/chat/completions` request:
 
 ```mermaid
 flowchart TD
-    A["客户端请求<br/>POST /v1/chat/completions"] --> B{扩展是否连接?}
-    B -- "否 (last_push > 120s)" --> B1["返回 503"]
-    B -- 是 --> C{模型是否存在?}
-    C -- 否 --> C1["模糊匹配模型名"]
-    C1 -- 仍未找到 --> C2["返回 404 + 可用模型列表"]
-    C1 -- 找到 --> D
-    C -- 是 --> D["构建 arena.ai 请求体"]
-    D --> E["生成 UUIDv7 (eval_id)"]
-    E --> F["拼接多轮对话历史"]
-    F --> G["从 token 池弹出 reCAPTCHA V3 token"]
-    G --> H["组装 headers<br/>(cookies + auth + UA)"]
+    A["Client Request<br/>POST /v1/chat/completions"] --> B{Is extension connected?}
+    B -- "No (last_push > 120s)" --> B1["Return 503"]
+    B -- Yes --> C{Does model exist?}
+    C -- No --> C1["Fuzzy match model name"]
+    C1 -- Still not found --> C2["Return 404 + Available models list"]
+    C1 -- Found --> D
+    C -- Yes --> D["Build arena.ai request body"]
+    D --> E["Generate UUIDv7 (eval_id)"]
+    E --> F["Concatenate multi-turn chat history"]
+    F --> G["Pop reCAPTCHA V3 token from pool"]
+    G --> H["Assemble headers<br/>(cookies + auth + UA)"]
     H --> I["POST arena.ai/nextjs-api/stream/create-evaluation"]
-    I --> J{stream 参数?}
-    J -- true --> K["逐行解析 SSE → 转换为 OpenAI chunk 格式"]
-    J -- false --> L["累积全部内容 → 返回完整 OpenAI 响应"]
+    I --> J{stream parameter?}
+    J -- true --> K["Parse SSE line by line → Convert to OpenAI chunk format"]
+    J -- false --> L["Accumulate all content → Return full OpenAI response"]
 ```
 
-### 关键技术点
+### Key Technical Points
 
-| 技术点 | 说明 |
+| Feature | Description |
 |-------|------|
-| **reCAPTCHA V3 绕过** | 扩展在真实浏览器环境中调用 `grecaptcha.enterprise.execute()`，获得高评分 token（有效期 ~2 分钟） |
-| **双 World 注入** | `injector.js` 运行在 MAIN world 可访问页面全局变量（grecaptcha、Next.js 数据）；`content.js` 运行在 ISOLATED world 可访问 Chrome API |
-| **Cookie 分片处理** | arena.ai 的 auth cookie 可能被分片存储为 `arena-auth-prod-v1.0` + `arena-auth-prod-v1.1`，服务器自动拼接 |
-| **Token 池管理** | 维护最多 10 个 V3 token 的滚动池，每 80 秒自动补充，过期 token (>120s) 自动清理 |
-| **SSE 协议转换** | arena.ai 使用自定义前缀（`a0:` 文本、`ag:` 推理、`ad:` 完成、`a2:` 心跳/图片、`a3:` 错误），服务器转换为标准 OpenAI SSE 格式 |
-| **模型自动发现** | 从 Next.js 的 `__NEXT_DATA__` 或 `__next_f` 中提取 `initialModels`，自动分类 text / image / vision 模型 |
+| **reCAPTCHA V3 Bypass** | The extension calls `grecaptcha.enterprise.execute()` in the real browser environment to obtain a high-scoring token (valid for ~2 mins). |
+| **Dual World Injection** | `injector.js` runs in the MAIN world to access page globals (grecaptcha, Next.js data); `content.js` runs in the ISOLATED world to access Chrome APIs. |
+| **Cookie Fragmentation Handling** | arena.ai's auth cookie might be fragmented as `arena-auth-prod-v1.0` + `arena-auth-prod-v1.1`, the server automatically concatenates them. |
+| **Token Pool Management** | Maintains a rolling pool of up to 10 V3 tokens, automatically refilling and cleaning up expired tokens (>120s). |
+| **SSE Protocol Conversion** | arena.ai uses custom prefixes (`a0:` text, `ag:` reasoning, `ad:` done, `a2:` heartbeat/image, `a3:` error), which the server converts to standard OpenAI SSE format. |
+| **Automatic Model Discovery** | Extracts `initialModels` from Next.js's `__NEXT_DATA__` or `__next_f` to auto-categorize text / image / vision models. |
 
-## 快速开始
+## Quick Start
 
-### 前置要求
+### Prerequisites
 
 - Python 3.8+
-- Chrome 或 Firefox 浏览器
-- 一个 [arena.ai](https://arena.ai) 账号（免费注册）
+- Chrome or Firefox Browser
+- An [arena.ai](https://arena.ai) account (free registration)
 
-### Step 1: 启动服务器
+### Step 1: Start the Server
 
 ```bash
 pip install -r requirements.txt
 python server.py
 ```
 
-服务器默认监听 `http://localhost:9090`，启动后会等待扩展连接。
+The server listens on `http://localhost:9090` by default, waiting for the extension to connect upon startup.
 
-### Step 2: 安装浏览器扩展
+### Step 2: Install Browser Extension
 
-#### Chrome 扩展
+#### Chrome Extension
 
-1. 打开 Chrome，地址栏输入 `chrome://extensions/`
-2. 开启右上角的 **开发者模式**
-3. 点击 **加载已解压的扩展程序**
-4. 选择项目中的 `extension/` 目录
+1. Open Chrome, enter `chrome://extensions/` in the address bar.
+2. Enable **Developer mode** in the top right corner.
+3. Click **Load unpacked**.
+4. Select the `extension/` directory from the project.
 
-#### Firefox 扩展
+#### Firefox Extension
 
-1. 打开 Firefox，地址栏输入 `about:debugging#/runtime/this-firefox`
-2. 点击 **临时载入附加组件**
-3. 选择项目中的 `extension-firefox/manifest.json` 文件
+1. Open Firefox, enter `about:debugging#/runtime/this-firefox` in the address bar.
+2. Click **Load Temporary Add-on**.
+3. Select the `extension-firefox/manifest.json` file from the project.
 
-### Step 3: 连接 Arena.ai
+### Step 3: Connect to Arena.ai
 
-1. 点击扩展图标，点击 **Open Arena.ai** 按钮（或手动打开 `https://arena.ai/?mode=direct`）
-2. 等待页面完全加载（约 3-5 秒）
-3. 再次点击扩展图标，确认以下状态均为绿色：
+1. Click the extension icon, click the **Open Arena.ai** button (or manually open `https://arena.ai/?mode=direct`).
+2. Wait for the page to fully load (about 3-5 seconds).
+3. Click the extension icon again, ensure the following statuses are all green:
    - **Server** → Connected
    - **Arena Tab** → Active
    - **Auth Cookie** → Yes
-   - **Models** → 数量 > 0
+   - **Models** → Count > 0
 
-### Step 4: 调用 API
+### Step 4: Call API
 
 ```bash
-# 查看所有可用模型
+# View all available models
 curl http://localhost:9090/v1/models
 
-# 非流式聊天
+# Non-streaming chat
 curl http://localhost:9090/v1/chat/completions \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer YOUR_API_KEY" \
   -d '{
     "model": "GPT-4o",
     "messages": [{"role": "user", "content": "Hello!"}]
   }'
 
-# 流式聊天
+# Streaming chat
 curl http://localhost:9090/v1/chat/completions \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer YOUR_API_KEY" \
   -d '{
     "model": "Claude 3.5 Sonnet",
     "messages": [{"role": "user", "content": "Hello!"}],
@@ -148,17 +150,17 @@ curl http://localhost:9090/v1/chat/completions \
   }'
 ```
 
-### 在 OpenAI SDK 中使用
+### Use with OpenAI SDK
 
 ```python
 from openai import OpenAI
 
 client = OpenAI(
     base_url="http://localhost:9090/v1",
-    api_key="not-needed",  # 无需 API Key
+    api_key="your-custom-api-key",  # Custom API keys are supported
 )
 
-# 流式输出
+# Streaming output
 response = client.chat.completions.create(
     model="GPT-4o",
     messages=[{"role": "user", "content": "Hello!"}],
@@ -170,97 +172,96 @@ for chunk in response:
         print(chunk.choices[0].delta.content, end="")
 ```
 
-### 支持的客户端
+### Supported Clients
 
-本服务兼容以下客户端和API网关：
+This service is compatible with the following clients and API gateways:
 
-- **OpenAI SDK** - 标准 OpenAI 格式
-- **Claude Code** - Anthropic Claude 客户端
-- **Gemini API** - Google Gemini 客户端
-- **Codex** - OpenAI Codex 客户端
-- **OpenCode** - 开源代码助手
-- **NewAPI** - OpenAI API 网关
-- **OneAPI** - 统一 API 网关
+- **OpenAI SDK** - Standard OpenAI format
+- **Claude Code** - Anthropic Claude client
+- **Gemini API** - Google Gemini client
+- **Codex** - OpenAI Codex client
+- **OpenCode** - Open source coding assistant
+- **NewAPI** - OpenAI API gateway
+- **OneAPI** - Unified API gateway
+- **Cursor / Cline / Windsurf** - AI coding agents
 
-服务器会自动检测客户端类型（通过 User-Agent）并适配相应的响应格式。
+The server will automatically detect the client type (via User-Agent) and adapt the response format accordingly.
 
-## API 端点
+## API Endpoints
 
-| 端点 | 方法 | 说明 |
+| Endpoint | Method | Description |
 |------|------|------|
-| `/v1/models` | GET | 列出所有可用模型（OpenAI 格式） |
-| `/v1/chat/completions` | POST | 聊天补全，支持 `stream: true/false` |
-| `/v1/extension/push` | POST | 扩展推送 token/cookies/models（内部使用） |
-| `/v1/extension/status` | GET | 查看扩展连接状态和 token 池信息 |
-| `/health` | GET | 健康检查 |
+| `/v1/models` | GET | List all available models (OpenAI format) |
+| `/v1/chat/completions` | POST | Chat completions, supports `stream: true/false` |
+| `/v1/api-keys` | GET, POST, DELETE | Manage custom API keys |
+| `/v1/extension/push` | POST | Extension pushes token/cookies/models (Internal use) |
+| `/v1/extension/status` | GET | View extension connection status and token pool info |
+| `/health` | GET | Health check |
 
-## 配置
+## Configuration
 
-### 服务器
+### Server
 
-| 环境变量 | 默认值 | 说明 |
+| Environment Variable | Default Value | Description |
 |---------|--------|------|
-| `PORT` | `9090` | 服务器监听端口 |
-| `API_KEY` | - | （可选）启用 OpenAI 风格鉴权，要求 `Authorization: Bearer <API_KEY>` |
-| `DEBUG` | - | 设置任意值开启调试日志 |
+| `PORT` | `9090` | Server listening port |
+| `ARENA2API_API_KEY` | Auto-generated | Optional override for the default API key |
+| `DEBUG` | - | Set any value to enable debug logs |
 
-### 扩展
+### Extension
 
-点击扩展图标，在弹窗中可修改 **Server URL**（默认 `http://127.0.0.1:9090`）。
+Click the extension icon, in the popup you can:
+- Modify the **Server URL** (default `http://127.0.0.1:9090`).
+- Manage **API Keys** to add, generate, or delete custom keys.
 
-### Chrome vs Firefox 差异
+### Chrome vs Firefox Differences
 
-| 特性 | Chrome 扩展 | Firefox 扩展 |
+| Feature | Chrome Extension | Firefox Extension |
 |------|------------|-------------|
-| Manifest 版本 | V3 (Service Worker) | V2 (Background Script) |
-| API 命名空间 | `chrome.*` | `browser.*` (兼容 `chrome.*`) |
-| 目录 | `extension/` | `extension-firefox/` |
+| Manifest Version | V3 (Service Worker) | V2 (Background Script) |
+| API Namespace | `chrome.*` | `browser.*` (compatible with `chrome.*`) |
+| Directory | `extension/` | `extension-firefox/` |
 
-## 项目结构
+## Project Structure
 
 ```
 arena2api/
-├── server.py              # FastAPI 代理服务器（OpenAI 格式转换 + arena.ai 调用）
-├── requirements.txt       # Python 依赖（fastapi, uvicorn, httpx）
-├── extension/             # Chrome 扩展 (Manifest V3)
-│   ├── manifest.json      # 扩展清单（权限、脚本注入配置）
-│   ├── background.js      # Service Worker — token 池管理、cookie 刷新、定时推送
-│   ├── content.js         # Content Script (ISOLATED) — injector ↔ background 消息桥
-│   ├── injector.js        # Page Script (MAIN) — reCAPTCHA 调用、模型提取、cookie 读取
-│   ├── popup.html/js      # 扩展弹窗 UI（状态监控、手动操作）
-│   └── icons/             # 扩展图标
-├── extension-firefox/     # Firefox 扩展 (Manifest V2)
-│   ├── manifest.json      # Firefox 扩展清单
-│   ├── background.js      # Background Script — 兼容 Firefox API
-│   ├── content.js         # Content Script — 兼容 Firefox API
-│   ├── injector.js        # Page Script（与 Chrome 版本相同）
-│   ├── popup.html/js      # 扩展弹窗 UI
-│   └── icons/             # 扩展图标
+├── server.py              # FastAPI proxy server (OpenAI format conversion + arena.ai calls)
+├── api_keys.json          # Persisted API keys
+├── requirements.txt       # Python dependencies (fastapi, uvicorn, httpx)
+├── extension/             # Chrome Extension (Manifest V3)
+│   ├── manifest.json      # Extension manifest (permissions, script injections)
+│   ├── background.js      # Service Worker — token pool management, cookie refresh, periodic push
+│   ├── content.js         # Content Script (ISOLATED) — injector ↔ background message bridge
+│   ├── injector.js        # Page Script (MAIN) — reCAPTCHA calls, model extraction, cookie reading
+│   ├── popup.html/js      # Extension popup UI (status monitoring, key management, manual actions)
+│   └── icons/             # Extension icons
+├── extension-firefox/     # Firefox Extension (Manifest V2)
+│   └── ...                # Similar structure to Chrome extension
 └── README.md
 ```
 
-## 常见问题
+## FAQ
 
-### 扩展状态显示 Disconnected
+### Extension status shows Disconnected
 
-确认 Python 服务器已启动且端口正确。扩展每 30 秒自动推送一次，也可点击 **Push** 按钮手动触发。
+Ensure the Python server is running and the port is correct. The extension automatically pushes data periodically. You can also click the **Push** button to manually trigger it.
 
-### 模型列表为空
+### Model list is empty
 
-确保 arena.ai 页面已完全加载。模型列表从页面的 Next.js 数据中提取，如果页面未加载完成则无法获取。尝试刷新 arena.ai 页面。
+Ensure the arena.ai page is fully loaded. The model list is extracted from the Next.js data on the page. Try refreshing the arena.ai page.
 
-### 请求返回 503
+### Requests return 503
 
-扩展超过 120 秒未推送数据，服务器判定连接断开。检查 arena.ai 标签页是否仍然打开，或重新打开页面。
+If the extension hasn't pushed data for a while, the server determines the connection is lost. Check if the arena.ai tab is still open, or reopen the page.
 
-### Token 不足导致请求失败
+### Request fails due to insufficient tokens
 
-reCAPTCHA token 有效期约 2 分钟，扩展每 80 秒自动补充。如果短时间内大量请求耗尽 token 池，稍等片刻即可恢复。
+reCAPTCHA tokens are valid for about 2 minutes. The extension now aggressively refreshes them automatically. If a large number of requests exhaust the token pool in a short time, wait a few seconds for it to recover.
 
-## 注意事项
+## Important Notes
 
-- **需要保持 arena.ai 标签页打开** — 扩展依赖页面环境获取 reCAPTCHA token
-- **Token 有效期约 2 分钟** — 扩展自动刷新，高频请求时可能需要等待补充
-- **免费使用** — arena.ai 本身免费，本工具仅做协议格式转换
-- **模型名称** — 使用 arena.ai 原始名称（如 `GPT-4o`、`Claude 3.5 Sonnet`），通过 `/v1/models` 查看完整列表
-- **仅限本地使用** — 服务器默认监听 `0.0.0.0`，生产环境请注意网络安全
+- **Keep the arena.ai tab open** — The extension relies on the page environment to get reCAPTCHA tokens.
+- **Free to use** — arena.ai itself is free, this tool only performs protocol format conversion.
+- **Model Names** — Use the original names from arena.ai (e.g. `GPT-4o`, `Claude 3.5 Sonnet`). View the full list via `/v1/models`.
+- **Local Use Only** — The server listens on `0.0.0.0` by default. Please pay attention to network security in production environments.

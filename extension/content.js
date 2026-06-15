@@ -56,14 +56,22 @@
         models: msg.models,
         pageCookies: msg.cookies,
       });
-      // 尝试获取初始 token
-      setTimeout(function() { fetchAndPushToken(); }, 2000);
+      // 开始持续 token 刷新
+      setTimeout(function() {
+        fetchAndPushToken();
+        startTokenRefreshLoop();
+      }, 2000);
     }
   });
 
   // ========== 获取 token 并推送给 background ==========
+  var fetchInProgress = false;
+
   function fetchAndPushToken() {
+    if (fetchInProgress) return;
+    fetchInProgress = true;
     callInjector('GET_TOKEN', { action: 'chat_submit' }).then(function(result) {
+      fetchInProgress = false;
       if (result.token) {
         console.log(TAG, 'Got V3 token:', result.token.length, 'chars');
         chrome.runtime.sendMessage({
@@ -73,8 +81,23 @@
         });
       }
     }).catch(function(err) {
+      fetchInProgress = false;
       console.warn(TAG, 'Token error:', err.message);
     });
+  }
+
+  // ========== Continuous token refresh loop ==========
+  // Keeps the token pool topped up so Arena never asks for v2 captcha
+  var refreshLoopStarted = false;
+
+  function startTokenRefreshLoop() {
+    if (refreshLoopStarted) return;
+    refreshLoopStarted = true;
+    console.log(TAG, 'Starting continuous token refresh loop (every 25s)');
+
+    setInterval(function() {
+      fetchAndPushToken();
+    }, 25000);  // Every 25 seconds (tokens expire in ~120s, this keeps pool full)
   }
 
   // ========== 监听 background 请求 ==========
@@ -129,19 +152,17 @@
   console.log(TAG, 'Content script loaded');
   chrome.runtime.sendMessage({ type: 'TAB_READY' });
 
-  // 定期检查 reCAPTCHA 是否可用，获取 token
+  // Check for reCAPTCHA availability and start fetching immediately
+  // NO 60-second limit — keep checking until reCAPTCHA is ready
   var checkCount = 0;
   var checker = setInterval(function() {
     checkCount++;
-    if (checkCount > 30) {  // 60秒后停止
-      clearInterval(checker);
-      return;
-    }
     callInjector('CHECK').then(function(result) {
       if (result.recaptcha) {
         clearInterval(checker);
-        console.log(TAG, 'reCAPTCHA ready, fetching token');
+        console.log(TAG, 'reCAPTCHA ready, starting token fetch');
         fetchAndPushToken();
+        startTokenRefreshLoop();
       }
     }).catch(function() {});
   }, 2000);

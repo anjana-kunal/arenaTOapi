@@ -524,38 +524,75 @@ async def chat_completions(request: Request):
         available = list(store.text_models.keys()) + list(store.image_models.keys())
         raise HTTPException(404, f"Model '{model_name}' not found. Available: {available[:20]}")
 
-    # 构建 prompt（取最后一条 user 消息）
-    prompt = ""
-    for msg in reversed(messages):
-        if msg.get("role") == "user":
-            content = msg.get("content", "")
-            if isinstance(content, list):
-                # 多模态消息
-                text_parts = [p.get("text", "") for p in content if p.get("type") == "text"]
-                prompt = "\n".join(text_parts)
-            else:
-                prompt = content
-            break
-    if not prompt:
-        prompt = messages[-1].get("content", "")
+    # ── Build the full prompt from messages ──
+    # Arena.ai is a single-prompt interface. We flatten the OpenAI
+    # multi-message format into one coherent prompt that preserves:
+    #   1. System instructions (critical for coding agents)
+    #   2. Full conversation history
+    #   3. Tool call/result messages
 
-    # 如果有 system message，拼接到 prompt 前面
-    system_parts = [m["content"] for m in messages if m.get("role") == "system"]
-    if system_parts:
-        prompt = "\n".join(system_parts) + "\n\n" + prompt
+    def _extract_text(content):
+        """Extract text from string or multimodal content array."""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for p in content:
+                if isinstance(p, dict) and p.get("type") == "text":
+                    parts.append(p.get("text", ""))
+                elif isinstance(p, str):
+                    parts.append(p)
+            return "\n".join(parts)
+        return str(content) if content else ""
 
-    # 如果有多轮对话，拼接历史
-    if len(messages) > 1:
-        history_parts = []
-        for msg in messages:
+    prompt_parts = []
+
+    # Collect system messages first (always at the top)
+    sys_texts = []
+    for msg in messages:
+        if msg.get("role") == "system":
+            text = _extract_text(msg.get("content", ""))
+            if text.strip():
+                sys_texts.append(text)
+
+    if sys_texts:
+        prompt_parts.append("[SYSTEM INSTRUCTIONS]\n" + "\n\n".join(sys_texts) + "\n[END SYSTEM INSTRUCTIONS]")
+
+    # Build conversation history (skip system — already handled above)
+    conversation_msgs = [m for m in messages if m.get("role") != "system"]
+
+    if len(conversation_msgs) == 1:
+        # Single message — just send it directly
+        prompt_parts.append(_extract_text(conversation_msgs[0].get("content", "")))
+    elif conversation_msgs:
+        # Multi-turn: format each message with role tags
+        for msg in conversation_msgs:
             role = msg.get("role", "user")
             content = msg.get("content", "")
-            if isinstance(content, list):
-                content = "\n".join(p.get("text", "") for p in content if p.get("type") == "text")
-            if role == "system":
-                continue  # 已经处理
-            history_parts.append(f"<|{role}|>\n{content}")
-        prompt = "\n".join(history_parts)
+            text = _extract_text(content)
+
+            # Handle tool calls (assistant requesting tool execution)
+            if role == "assistant" and msg.get("tool_calls"):
+                tool_lines = []
+                for tc in msg["tool_calls"]:
+                    fn = tc.get("function", {})
+                    tool_lines.append(f"[Tool Call: {fn.get('name', 'unknown')}]\n{fn.get('arguments', '')}")
+                if text:
+                    tool_lines.insert(0, text)
+                text = "\n".join(tool_lines)
+
+            # Handle tool results
+            if role == "tool":
+                tool_name = msg.get("name", "tool")
+                text = f"[Tool Result: {tool_name}]\n{text}"
+                role = "tool_result"
+
+            if text.strip():
+                prompt_parts.append(f"[{role.upper()}]\n{text}")
+
+    prompt = "\n\n".join(prompt_parts)
+
+    log.debug(f"Built prompt: {len(prompt)} chars, {len(messages)} messages, {len(sys_texts)} system msgs")
 
     # 获取 reCAPTCHA token
     v3_token = store.pop_v3_token()
@@ -606,12 +643,12 @@ async def chat_completions(request: Request):
         "cookie": store.build_cookie_header(),
     }
 
-    # 添加认证 header（如果有 auth_token）
+    # 添加认证 header
     if store.auth_token:
         headers["authorization"] = f"Bearer {store.auth_token}"
 
     url = ARENA_CREATE_EVAL
-    log.info(f"Sending to arena.ai: model={model_name}, eval_id={eval_id}, has_v3={bool(v3_token)}, has_v2={bool(v2_token)}")
+    log.info(f"Sending to arena.ai: model={model_name}, eval_id={eval_id}, has_v3={bool(v3_token)}, has_v2={bool(v2_token)}, prompt_len={len(prompt)}")
 
     if stream:
         return StreamingResponse(
