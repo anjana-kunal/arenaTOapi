@@ -5,7 +5,7 @@
 <title>Arena2API</title>
 <style>
 * { margin:0; padding:0; box-sizing:border-box; }
-body { width:340px; font-family:system-ui,sans-serif; background:#111827; color:#e5e7eb; padding:16px; }
+body { width:380px; font-family:system-ui,sans-serif; background:#111827; color:#e5e7eb; padding:16px; }
 h1 { font-size:15px; color:#fff; margin-bottom:12px; display:flex; align-items:center; gap:6px; }
 .card { background:#1f2937; border-radius:8px; padding:10px 12px; margin-bottom:10px; }
 .row { display:flex; justify-content:space-between; align-items:center; padding:3px 0; font-size:12px; }
@@ -24,10 +24,28 @@ button { background:#374151; color:#34d399; border:1px solid #34d39933; border-r
 button:hover { background:#34d39922; }
 button.pri { background:#34d399; color:#111827; font-weight:600; }
 button.pri:hover { background:#2dd4a0; }
+button.danger { color:#f87171; border-color:#f8717133; }
+button.danger:hover { background:#f8717122; }
 .btns { display:flex; gap:6px; margin-top:10px; }
 .btns button { flex:1; }
 .foot { margin-top:10px; text-align:center; font-size:10px; color:#4b5563; }
 .foot a { color:#34d399; text-decoration:none; }
+
+/* API Key section */
+.key-item { display:flex; align-items:center; gap:6px; padding:4px 0; font-size:11px; border-bottom:1px solid #374151; }
+.key-item:last-child { border-bottom:none; }
+.key-val { flex:1; font-family:'Courier New',monospace; color:#34d399; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.key-name { color:#9ca3af; font-size:10px; margin-left:4px; }
+.key-actions { display:flex; gap:4px; }
+.key-actions button { padding:3px 6px; font-size:10px; }
+.key-list { max-height:100px; overflow-y:auto; margin-bottom:8px; }
+.key-badge { display:inline-block; padding:1px 5px; border-radius:3px; font-size:9px; font-weight:600; }
+.key-badge.env { background:#fbbf2422; color:#fbbf24; }
+.key-badge.gen { background:#34d39922; color:#34d399; }
+.key-badge.cust { background:#818cf822; color:#818cf8; }
+.copy-toast { position:fixed; bottom:20px; left:50%; transform:translateX(-50%); background:#34d399; color:#111827; padding:6px 16px; border-radius:6px; font-size:12px; font-weight:600; display:none; z-index:100; animation:fadeIn 0.2s ease; }
+@keyframes fadeIn { from { opacity:0; transform:translateX(-50%) translateY(10px); } to { opacity:1; transform:translateX(-50%) translateY(0); } }
+.divider { height:1px; background:#374151; margin:10px 0; }
 </style>
 </head>
 <body>
@@ -47,6 +65,22 @@ button.pri:hover { background:#2dd4a0; }
   <div class="row"><span class="label">Models</span><span class="val" id="mdl">0</span></div>
 </div>
 
+<div class="card">
+  <div class="title">🔑 API Keys</div>
+  <div id="keyList" class="key-list">
+    <div style="color:#6b7280; font-size:11px; padding:4px 0;">Loading...</div>
+  </div>
+  <div class="divider"></div>
+  <div class="inp">
+    <input type="text" id="customKey" placeholder="Enter custom API key...">
+    <button id="addKey">Add</button>
+  </div>
+  <div class="inp">
+    <input type="text" id="keyName" placeholder="Key name (optional)">
+    <button id="genKey" class="pri">Generate</button>
+  </div>
+</div>
+
 <div class="title">Server URL</div>
 <div class="inp">
   <input type="text" id="url" placeholder="http://127.0.0.1:9090">
@@ -59,7 +93,9 @@ button.pri:hover { background:#2dd4a0; }
   <button id="push">Push</button>
 </div>
 
-<div class="foot">v1.0.1</div>
+<div class="foot">v1.1.0</div>
+
+<div class="copy-toast" id="toast">Copied!</div>
 
 <script src="popup.js"></script>
 </body>

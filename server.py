@@ -20,7 +20,9 @@ import re
 import secrets
 import time
 import uuid
+from pathlib import Path
 from typing import Optional
+
 
 import httpx
 import uvicorn
@@ -41,17 +43,121 @@ log = logging.getLogger("arena2api")
 # 配置
 # ============================================================
 PORT = int(os.environ.get("PORT", "9090"))
-API_KEY = (
-    os.environ.get("ARENA2API_API_KEY")
-    or os.environ.get("API_KEY")
-    or ""
-).strip()
 ARENA_BASE = "https://arena.ai"
 ARENA_CREATE_EVAL = f"{ARENA_BASE}/nextjs-api/stream/create-evaluation"
 ARENA_POST_EVAL = f"{ARENA_BASE}/nextjs-api/stream/post-to-evaluation"  # + /{id}
 
 # reCAPTCHA
 RECAPTCHA_V3_SITEKEY = "6LeTGMcsAAAAALuIlkVwIxaAuZA8VledA6d3Nnb0"
+
+# ============================================================
+# API Key Manager (persisted to api_keys.json)
+# ============================================================
+API_KEYS_FILE = Path(__file__).parent / "api_keys.json"
+
+
+class APIKeyManager:
+    """Manages API keys for authenticating OpenAI-compatible requests.
+
+    Keys are persisted to a JSON file next to server.py.
+    Supports env-var keys (ARENA2API_API_KEY / API_KEY) as fallback.
+    """
+
+    def __init__(self, path: Path = API_KEYS_FILE):
+        self.path = path
+        self.keys: dict[str, dict] = {}  # key_string -> {name, created, ...}
+        self._load()
+
+    # -- persistence ------------------------------------------------
+    def _load(self):
+        if self.path.exists():
+            try:
+                with open(self.path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                self.keys = {k: v for k, v in data.items() if isinstance(v, dict)}
+            except (json.JSONDecodeError, IOError):
+                self.keys = {}
+        # Also honour env-var keys (read-only, non-deletable)
+        for env in ("ARENA2API_API_KEY", "API_KEY"):
+            val = (os.environ.get(env) or "").strip()
+            if val and val not in self.keys:
+                self.keys[val] = {
+                    "name": f"env:{env}",
+                    "created": int(time.time()),
+                    "source": "env",
+                }
+
+    def _save(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(self.keys, f, indent=2)
+
+    # -- public api -------------------------------------------------
+    def generate_key(self, name: str = "") -> str:
+        """Generate a new random API key and persist it."""
+        raw = secrets.token_urlsafe(32)
+        key = f"sk-arena-{raw}"
+        self.keys[key] = {
+            "name": name or "auto-generated",
+            "created": int(time.time()),
+            "source": "generated",
+        }
+        self._save()
+        return key
+
+    def add_key(self, key: str, name: str = "") -> bool:
+        """Add a custom user-supplied key. Returns False if already exists."""
+        if key in self.keys:
+            return False
+        self.keys[key] = {
+            "name": name or "custom",
+            "created": int(time.time()),
+            "source": "custom",
+        }
+        self._save()
+        return True
+
+    def delete_key(self, key: str) -> bool:
+        """Delete a key. Env-var keys cannot be deleted."""
+        info = self.keys.get(key)
+        if not info:
+            return False
+        if info.get("source") == "env":
+            return False
+        del self.keys[key]
+        self._save()
+        return True
+
+    def validate(self, key: str) -> bool:
+        """Check if a key is valid."""
+        return key in self.keys
+
+    def has_keys(self) -> bool:
+        """Returns True if at least one key is configured."""
+        return len(self.keys) > 0
+
+    def list_keys(self) -> list[dict]:
+        """Return key info (masked) for the management UI."""
+        result = []
+        for k, info in self.keys.items():
+            masked = k[:10] + "..." + k[-4:] if len(k) > 16 else k[:4] + "..."
+            result.append({
+                "key": k,
+                "key_masked": masked,
+                "name": info.get("name", ""),
+                "created": info.get("created", 0),
+                "source": info.get("source", "unknown"),
+            })
+        return result
+
+    def ensure_default(self) -> str:
+        """Ensure at least one key exists. Returns the key."""
+        if self.keys:
+            return next(iter(self.keys))
+        return self.generate_key("default")
+
+
+key_manager = APIKeyManager()
+
 
 # ============================================================
 # UUIDv7
@@ -264,17 +370,22 @@ async def openai_http_exception_handler(request: Request, exc: HTTPException):
     )
 
 def verify_api_key(request: Request):
-    """Optional API key auth for OpenAI endpoints.
+    """API key auth for OpenAI endpoints.
 
-    If API_KEY is set, require: Authorization: Bearer <API_KEY>
+    If keys exist, require: Authorization: Bearer <key>
+    Extension endpoints (/v1/extension/*) are exempt.
     """
-    if not API_KEY:
+    if not key_manager.has_keys():
         return
 
     auth_header = request.headers.get("authorization", "")
-    expected = f"Bearer {API_KEY}"
-    if auth_header != expected:
+    if not auth_header.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing API key. Use: Authorization: Bearer <your-key>")
+
+    token = auth_header[7:]  # strip "Bearer "
+    if not key_manager.validate(token):
         raise HTTPException(status_code=401, detail="Invalid API key")
+
 
 
 # ============================================================
@@ -815,6 +926,60 @@ async def non_stream_response(url, payload, headers, model_name, eval_id, client
 
 
 # ============================================================
+# API Key Management Endpoints
+# ============================================================
+@app.get("/v1/api-keys")
+async def list_api_keys():
+    """List all configured API keys (masked)."""
+    return {"keys": key_manager.list_keys()}
+
+
+@app.post("/v1/api-keys/generate")
+async def generate_api_key(request: Request):
+    """Generate a new random API key."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    name = body.get("name", "")
+    key = key_manager.generate_key(name)
+    return {"key": key, "message": "API key generated. Save it — it won't be shown again in full."}
+
+
+@app.post("/v1/api-keys/add")
+async def add_custom_api_key(request: Request):
+    """Add a custom user-supplied API key."""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON")
+    key = body.get("key", "").strip()
+    name = body.get("name", "custom")
+    if not key:
+        raise HTTPException(400, "'key' field is required")
+    if len(key) < 8:
+        raise HTTPException(400, "API key must be at least 8 characters")
+    if key_manager.add_key(key, name):
+        return {"message": "API key added successfully"}
+    raise HTTPException(409, "API key already exists")
+
+
+@app.delete("/v1/api-keys")
+async def delete_api_key(request: Request):
+    """Delete an API key."""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON")
+    key = body.get("key", "").strip()
+    if not key:
+        raise HTTPException(400, "'key' field is required")
+    if key_manager.delete_key(key):
+        return {"message": "API key deleted"}
+    raise HTTPException(404, "Key not found or cannot be deleted (env-var keys are read-only)")
+
+
+# ============================================================
 # 健康检查
 # ============================================================
 @app.get("/health")
@@ -822,8 +987,9 @@ async def non_stream_response(url, payload, headers, model_name, eval_id, client
 async def health():
     return {
         "status": "ok",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "extension": store.status(),
+        "api_key_required": key_manager.has_keys(),
     }
 
 
@@ -831,7 +997,18 @@ async def health():
 # 启动
 # ============================================================
 if __name__ == "__main__":
+    # Ensure a default API key exists
+    default_key = key_manager.ensure_default()
     log.info(f"Starting arena2api on port {PORT}")
     log.info(f"OpenAI API: http://localhost:{PORT}/v1")
+    log.info(f"")
+    log.info(f"╔══════════════════════════════════════════════════════════╗")
+    log.info(f"║  🔑  API Key: {default_key}")
+    log.info(f"╚══════════════════════════════════════════════════════════╝")
+    log.info(f"")
+    log.info(f"Use this in your AI agent config:")
+    log.info(f"  Base URL: http://localhost:{PORT}/v1")
+    log.info(f"  API Key:  {default_key}")
+    log.info(f"")
     log.info("Waiting for Chrome extension to connect...")
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info")
